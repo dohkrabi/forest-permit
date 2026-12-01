@@ -3282,7 +3282,8 @@ function ksDiff(b, c) {
       bs.forEach(function (x) { if (cs.indexOf(x) < 0) ops.push({ k: 'srm', a: k, v: x }); });
     } else if (KS_SUBOBJ.indexOf(k) >= 0 && (ksIsObj(cv) || cv === undefined) && (ksIsObj(bv) || bv === undefined)) {
       if (cv === undefined) { if (bv !== undefined) ops.push({ k: 'del', p: k }); return; }
-      var bo = bv || {}, sk = {};
+      if (bv === undefined) { ops.push({ k: 'set', p: k, v: ksClone(cv) }); return; }   // v90: ส่วนกลางยังไม่มีช่องนี้ → ส่งทั้งช่อง (แม้ว่าง)
+      var bo = bv, sk = {};
       Object.keys(bo).forEach(function (x) { sk[x] = 1; }); Object.keys(cv).forEach(function (x) { sk[x] = 1; });
       Object.keys(sk).forEach(function (x) {
         if (!(x in cv)) ops.push({ k: 'del', p: k + '.' + x });
@@ -3369,14 +3370,33 @@ function applyInPlace(tg,src){
 function afterChange(rt,ch){
   if(!ch.size||rt!==CUR||!UI.classList.contains('show')) return;
   const has=a=>a.some(k=>ch.has(k));
-  if(has(['lm','plr','plb','plJh'])) for(const p of PAGES) if(p.plan){drawJ(p); drawLm(p); placePlan(p);}
+  if($('rpF').dataset.err){safeShow(); return;}            // เคยเปิดไม่สำเร็จ → ลองวาดใหม่ทั้งหมดด้วยข้อมูลล่าสุด
+  if(has(['lm','plr','plb','plJh'])) try{for(const p of PAGES) if(p.plan){drawJ(p); drawLm(p); placePlan(p);}}catch(e){console.warn(e);}
   if(has(['sel','mode','fk','cut','f','tt','ikm','lm','plr','plJh'])) formRefresh();
-  if(has(['sel','mode','fk','cut'])) later(rebuild,50); else if(has(['f','tt'])) later(updateTexts,100);
+  if(has(['sel','mode','fk','cut'])) later(()=>safeRun(rebuild),50); else if(has(['f','tt'])) later(()=>safeRun(updateTexts),100);
 }
 function formRefresh(){
   const a=document.activeElement;
   if(a&&$('rpF').contains(a)&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)){SYNC.formLater=true; return;}   // กำลังพิมพ์ — รอออกจากช่องก่อน
-  SYNC.formLater=false; renderForm();
+  SYNC.formLater=false; safeRun(renderForm);
+}
+/* v90: วาดฟอร์ม/หน้ารายงานแบบไม่ให้หน้าว่าง — ถ้าพังให้แสดงข้อความแทน */
+function safeRun(fn){try{fn(); return true;}catch(e){showErr(e); return false;}}
+function safeShow(){ delete $('rpF').dataset.err; if(safeRun(renderForm)) safeRun(rebuild); }
+function showErr(e){
+  console.error('report render',e);
+  const names=Object.keys(AREA).filter(n=>kindsOf(n).length).sort((a,b)=>a.localeCompare(b,'th',{numeric:true}));
+  const F=$('rpF'); F.dataset.err='1';
+  F.innerHTML=`<div class="note" style="border-left:4px solid #b71c1c;padding:10px;line-height:1.7">
+    <b style="color:#b71c1c">⚠️ เปิดรายงานสาย ${esc(CUR||'')} ไม่สำเร็จ</b><br>
+    <span style="font-size:12px;color:#666">${esc(String(e&&e.message||e))}</span><br>
+    <button data-ks="reset" style="margin:6px 0">↻ ล้างข้อมูลสายนี้ในเครื่อง แล้วโหลดจากส่วนกลางใหม่</button><br>
+    เลือกสายอื่น: <select data-ks-route><option value="">— เลือก —</option>${names.map(n=>`<option>${esc(n)}</option>`).join('')}</select></div>`;
+}
+async function resetRoute(){
+  if(!CUR||!confirm(`ล้างข้อมูลสาย ${CUR} ในเครื่องนี้ แล้วโหลดจากส่วนกลางใหม่?\n(สิ่งที่แก้ในเครื่องแต่ยังไม่ได้ส่งขึ้นส่วนกลางจะหาย)`)) return;
+  delete ST.r[CUR]; delete SYNC.base[CUR]; SYNC.dirty.delete(CUR); saveBase();
+  await syncLoad(true); setRoute(CUR);
 }
 async function syncRoute(rt){
   const cur=ST.r[rt]; if(!cur) return true;
@@ -3421,7 +3441,11 @@ function syncLoad(force){
       for(const rt of new Set([...Object.keys(srv),...Object.keys(ST.r)])){
         const loc=ST.r[rt], base=SYNC.base[rt], s=srv[rt];
         let pend=[];
-        if(loc&&base) pend=ksDiff(base,ksEnsureIds(loc));   // แก้ไว้ตอนออฟไลน์
+        if(loc&&base){                                       // แก้ไว้ตอนออฟไลน์
+          pend=ksDiff(base,ksEnsureIds(loc));
+          // กันพลาด: อาร์เรย์ในเครื่องว่างทั้งหมด (เช่น สายเพิ่งถูกสร้างใหม่ก่อนโหลดเสร็จ) ไม่ถือเป็นการตั้งใจลบ
+          pend=pend.filter(o=>!(o.k==='rm'&&!(Array.isArray(loc[o.a])&&loc[o.a].length)));
+        }
         else if(loc){                                        // ไม่มีฐานเดิม: หาสถานที่/ทางเชื่อมในเครื่องที่ส่วนกลางยังไม่มี
           const sv=s||{};
           for(const a of KS_IDARR){
@@ -3484,7 +3508,10 @@ function ksSetUrl(){
 }
 let CUR=null, PAGES=[], TL=[], OFFS={}, REQS=null;
 const $=s=>document.getElementById(s);
-function R(){return ST.r[CUR]||(ST.r[CUR]={mode:'all',sel:[],f:{},tt:{}});}
+function R(){const r=ST.r[CUR]||(ST.r[CUR]={});   // v93 เติมช่องที่ขาด (ข้อมูลจากส่วนกลางอาจไม่มีบางช่อง)
+  if(!r.mode) r.mode='all'; if(!Array.isArray(r.sel)) r.sel=[];
+  if(!r.f||typeof r.f!=='object'||Array.isArray(r.f)) r.f={}; if(!r.tt||typeof r.tt!=='object'||Array.isArray(r.tt)) r.tt={};
+  return r;}
 function kindsOf(name){return REQK.filter(k=>AREA[name]&&AREA[name][k]);}
 function FK(){const r=R(), ks=kindsOf(CUR); if(!ks.includes(r.fk)) r.fk=ks[0]||'nrf'; return r.fk;}
 const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -4831,13 +4858,15 @@ async function exportOcl(){
 
 /* ---------- เปิด/ปิด/พิมพ์ ---------- */
 async function setRoute(name){
-  await syncLoad();
   CUR=name; ST.last=name; R(); save();
   if(ALLREQ==null) ALLREQ=await readReqs();
   REQS=matchReqs();
-  if(!R().f._filled) prefill(false);
-  if(!R().f.nrfName){const a=nrfNamesOfRoute(); if(a){R().f.nrfName=a; save();}}
-  renderForm(); rebuild();
+  try{
+    if(!R().f._filled) prefill(false);
+    if(!R().f.nrfName){const a=nrfNamesOfRoute(); if(a){R().f.nrfName=a; save();}}
+  }catch(e){console.warn('prefill',e);}
+  safeShow();
+  if(SYNC.url) syncLoad();          // v93 ไม่รอส่วนกลาง — ข้อมูลที่ต่างจะถูกวาดใหม่เองเมื่อโหลดเสร็จ
 }
 function openRpt(name){
   if(!areaReady){toast('กำลังคำนวณพื้นที่เขตทางในป่า… ลองใหม่อีกครู่',2600);return;}
@@ -4867,7 +4896,8 @@ async function doPrint(){
 $('rpX').onclick=closeRpt;
 $('rpSync').onclick=()=>{const s=SYNC.st; if(s==='off') ksSetUrl(); else if(s==='lock'||s==='view') askPin(); else if(s==='err'){SYNC.loaded?syncFlush():syncLoad(true);} else syncLoad(true);};
 $('rpSyncR').onclick=async()=>{if(!SYNC.url){ksSetUrl();return;} await syncLoad(true); if(SYNC.loaded) toast('โหลดข้อมูลล่าสุดแล้ว',1500);};
-$('rpF').addEventListener('click',e=>{const a=e.target.closest('[data-ks]'); if(!a) return; e.preventDefault(); if(a.dataset.ks==='pin') askPin(); else ksSetUrl();});
+$('rpF').addEventListener('click',e=>{const a=e.target.closest('[data-ks]'); if(!a) return; e.preventDefault(); const k=a.dataset.ks; if(k==='pin') askPin(); else if(k==='reset') resetRoute(); else ksSetUrl();});
+$('rpF').addEventListener('change',e=>{const sl=e.target.closest('[data-ks-route]'); if(sl&&sl.value) setRoute(sl.value);});
 $('rpF').addEventListener('focusout',()=>setTimeout(()=>{if(SYNC.formLater) formRefresh();},200));
 setInterval(()=>{if(UI.classList.contains('show')&&document.visibilityState==='visible'&&SYNC.loaded&&!SYNC.busy&&!SYNC.dirty.size&&!document.querySelector('.pl-ed')&&!PLMODE) syncLoad(true);},60000);
 $('rpP').onclick=doPrint;
